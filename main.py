@@ -2,9 +2,18 @@ import os
 
 # Domain masks: bit (v-1) set means value v is still possible in the cell.
 # KEEP_GT[v] keeps values > v, KEEP_LT[v] keeps values < v.
+# CSQ[m] is the squared candidate count of a mask (branching key numerator),
+# MINV/MAXV[m] its smallest/largest value, DOMT[(lo<<4)|hi] the mask of
+# the value range lo..hi. Tables replace bit_length() calls in hot loops.
 KEEP_GT = [~((1 << v) - 1) for v in range(10)]
 KEEP_LT = [(1 << (v - 1)) - 1 if v else 0 for v in range(10)]
-POP = [i.bit_count() for i in range(256)]  # candidate count of a mask
+CSQ = [i.bit_count() ** 2 for i in range(256)]
+MINV = [(i & -i).bit_length() if i else 0 for i in range(256)]
+MAXV = [i.bit_length() for i in range(256)]
+DOMT = [0] * 256
+for _lo in range(1, 10):
+    for _hi in range(_lo, 10):
+        DOMT[(_lo << 4) | _hi] = ((1 << (_hi - _lo + 1)) - 1) << (_lo - 1)
 TOPO = {}  # n -> (peers, units, cell_dirty); shared by every puzzle of a size
 
 
@@ -31,45 +40,68 @@ def solve(n, grid, ineq):
     mc = n * n
     peers, units, cell_dirty = topo(n)
     full = (1 << n) - 1
-    greater = [[] for _ in range(mc)]
-    smaller = [[] for _ in range(mc)]
+    kg = KEEP_GT
+    kl = KEEP_LT
+    csq = CSQ
+    minv = MINV
+    maxv = MAXV
+    # Inequality adjacency, built on demand (None = no neighbours).
+    greater = [None] * mc
+    smaller = [None] * mc
     indeg = [0] * mc
+    # Weighted-degree branching weights, learned from contradictions:
+    # cells involved in a wipe-out get heavier and are branched on sooner
+    # (key = candidates^2 / weight). Inequality wipe-outs bump harder:
+    # they proved the most informative conflicts on hard puzzles.
+    weight = [1] * mc
     for t in range(0, len(ineq), 4):
         a = ineq[t] * n + ineq[t + 1]
         b = ineq[t + 2] * n + ineq[t + 3]
-        greater[a].append(b)
-        smaller[b].append(a)
+        g = greater[a]
+        if g is None:
+            greater[a] = [b]
+        else:
+            g.append(b)
+        s = smaller[b]
+        if s is None:
+            smaller[b] = [a]
+        else:
+            s.append(a)
         indeg[b] += 1
-    greater = [tuple(g) for g in greater]
-    smaller = [tuple(s) for s in smaller]
-    # Weighted-degree branching weights, learned from contradictions:
-    # when a row/column/inequality wipes a cell out, its cells get heavier
-    # and are branched on sooner (key = candidates^2 / weight).
-    weight = [1 + len(greater[i]) + len(smaller[i]) for i in range(mc)]
+        weight[a] += 1
+        weight[b] += 1
 
     # Longest-chain bounds with givens folded in: lo[i] is 1 + the longest
     # chain of '<' ending at i (a given pushes its value along the chain),
     # hi[i] likewise from the other end. Domains start bound-consistent.
+    # root_dirty collects the rows/columns that hold a given or a
+    # bound-trimmed cell; other units start with full domains everywhere
+    # and cannot hold a hidden single, so they need no first scan.
     lo = [1] * mc
     hi = [n] * mc
+    root_dirty = 0
     for i, v in enumerate(grid):
         if v:
             lo[i] = hi[i] = v
+            root_dirty |= cell_dirty[i]
     order = [i for i in range(mc) if not indeg[i]]
     for a in order:  # Kahn topological order; order grows while iterating
         la = lo[a] + 1
-        for b in greater[a]:
+        for b in greater[a] or ():
             if lo[b] < la:
                 lo[b] = la
+                root_dirty |= cell_dirty[b]
             indeg[b] -= 1
             if not indeg[b]:
                 order.append(b)
     for b in reversed(order):
         hb = hi[b] - 1
-        for a in smaller[b]:
+        for a in smaller[b] or ():
             if hi[a] > hb:
                 hi[a] = hb
-    dom = [((1 << (hi[i] - lo[i] + 1)) - 1) << (lo[i] - 1) for i in range(mc)]
+                root_dirty |= cell_dirty[a]
+    domt = DOMT
+    dom = [domt[(l << 4) | h] for l, h in zip(lo, hi)]
 
     def propagate(dom, stack):
         # Queue codes are cell | flags<<6: flag 1 = became a singleton
@@ -78,6 +110,15 @@ def solve(n, grid, ineq):
         # cells that must be smaller). A shrink that moves no extreme
         # and is not a singleton queues nothing. Returns a bitmask of
         # rows/columns whose cells shrank, or -1 on contradiction.
+        peers_l = peers
+        cd = cell_dirty
+        greater_l = greater
+        smaller_l = smaller
+        weight_l = weight
+        kg_l = kg
+        kl_l = kl
+        minv_l = minv
+        maxv_l = maxv
         append = stack.append
         pop = stack.pop
         dirty = 0
@@ -88,17 +129,16 @@ def solve(n, grid, ineq):
             m = dom[i]
             if f & 1:
                 bit = m
-                for p in peers[i]:
+                for p in peers_l[i]:
                     pm = dom[p]
                     if pm & bit:
                         nm = pm ^ bit
                         if not nm:
-                            for j in units[i // n] if p // n == i // n \
-                                    else units[n + i % n]:
-                                weight[j] += 1
+                            weight_l[i] += 1
+                            weight_l[p] += 1
                             return -1
                         dom[p] = nm
-                        dirty |= cell_dirty[p]
+                        dirty |= cd[p]
                         if nm & (nm - 1):
                             if bit > nm:        # maximum fell
                                 append(p | 256)
@@ -109,34 +149,34 @@ def solve(n, grid, ineq):
                         else:
                             append(p | 192)     # singleton + minimum rose
             if f & 2:
-                g = greater[i]
+                g = greater_l[i]
                 if g:
-                    keep = KEEP_GT[(m & -m).bit_length()]
+                    keep = kg_l[minv_l[m]]
                     for b in g:
                         bm = dom[b]
                         nm = bm & keep
                         if nm != bm:
                             if not nm:
-                                weight[i] += 1
-                                weight[b] += 1
+                                weight_l[i] += 3
+                                weight_l[b] += 3
                                 return -1
                             dom[b] = nm
-                            dirty |= cell_dirty[b]
+                            dirty |= cd[b]
                             append(b | (192 if not nm & (nm - 1) else 128))
             if f & 4:
-                s = smaller[i]
+                s = smaller_l[i]
                 if s:
-                    keep = KEEP_LT[m.bit_length()]
+                    keep = kl_l[maxv_l[m]]
                     for a in s:
                         am = dom[a]
                         nm = am & keep
                         if nm != am:
                             if not nm:
-                                weight[i] += 1
-                                weight[a] += 1
+                                weight_l[i] += 3
+                                weight_l[a] += 3
                                 return -1
                             dom[a] = nm
-                            dirty |= cell_dirty[a]
+                            dirty |= cd[a]
                             append(a | (320 if not nm & (nm - 1) else 256))
         return dirty
 
@@ -163,22 +203,27 @@ def solve(n, grid, ineq):
             hs = once & ~twice & ~singles
             if hs:
                 stack = []
-                for i in unit:
-                    inter = dom[i] & hs
-                    if inter and inter != dom[i]:
-                        if inter & (inter - 1):
-                            for j in unit:
-                                weight[j] += 1
-                            return -1
-                        old = dom[i]
-                        dom[i] = inter
-                        dirty |= cell_dirty[i]
-                        f = 64  # singleton
-                        if old.bit_length() > inter.bit_length():
-                            f |= 256
-                        if (old & -old) < inter:
-                            f |= 128
-                        stack.append(i | f)
+                while hs:
+                    inter = hs & -hs
+                    hs ^= inter
+                    for i in unit:
+                        if dom[i] & inter:
+                            break
+                    else:  # two hidden singles wanted the same cell
+                        for j in unit:
+                            weight[j] += 1
+                        return -1
+                    old = dom[i]
+                    if old == inter:
+                        continue
+                    dom[i] = inter
+                    dirty |= cell_dirty[i]
+                    f = 64  # singleton
+                    if maxv[old] > maxv[inter]:
+                        f |= 256
+                    if minv[old] < minv[inter]:
+                        f |= 128
+                    stack.append(i | f)
                 if stack:
                     d = propagate(dom, stack)
                     if d < 0:
@@ -189,14 +234,18 @@ def solve(n, grid, ineq):
     def search(dom, dirty):
         if hidden(dom, dirty) < 0:
             return None
+        # Branch on the smallest candidates^2 / weight, compared by
+        # cross-multiplication to keep the scan in integers.
         best = -1
-        best_key = 1e18
+        best_num = 0
+        best_w = 1
         for i, m in enumerate(dom):
-            c = POP[m]
-            if c > 1:
-                key = c * c / weight[i]
-                if key < best_key:
-                    best_key = key
+            if m & (m - 1):
+                num = csq[m]
+                w = weight[i]
+                if best < 0 or num * best_w < best_num * w:
+                    best_num = num
+                    best_w = w
                     best = i
         if best < 0:
             return dom
@@ -213,8 +262,11 @@ def solve(n, grid, ineq):
                     return r
         return None
 
-    propagate(dom, [i | 448 for i, v in enumerate(grid) if v])
-    return search(dom, (1 << (2 * n)) - 1)
+    # Queue every initially-singleton cell, not just the givens: a cell
+    # the chain bounds already pin to one value must still clear that
+    # value from its row and column before the search starts.
+    d = propagate(dom, [i | 448 for i in range(mc) if lo[i] == hi[i]])
+    return search(dom, root_dirty | d)
 
 
 def main():
@@ -234,7 +286,7 @@ def main():
         ineq = nums[pos:pos + 4 * k]
         pos += 4 * k
         dom = solve(n, grid, ineq)
-        vals = [str(d.bit_length()) for d in dom]
+        vals = [" 12345678"[d.bit_length()] for d in dom]
         for r in range(n):
             out.append(" ".join(vals[r * n:(r + 1) * n]))
     with open(out_dir + "/" + name[:-3] + ".out", "w") as fh:
